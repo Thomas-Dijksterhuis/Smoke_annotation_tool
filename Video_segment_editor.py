@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
+from operator import index
 import tkinter as tk
-from tkinter import filedialog, messagebox
+from tkinter import filedialog, messagebox, simpledialog
 import os
 import json
 import time
 import gc
+import re
+import subprocess
+import numpy as np
 from PIL import Image, ImageTk
 import cv2
 
@@ -54,10 +58,231 @@ class Config:
     
     # Video file types
     videoFiletypes = [
-        ("Video files", "*.mp4 *.avi *.mov *.mkv *.wmv"),
+        ("Video files", "*.mp4 *.avi *.mov *.mkv *.wmv *.h264 *.m4v *.nv12"),
         ("MP4 files", "*.mp4"),
+        ("Raw H.264 files", "*.h264"),
+        ("Raw NV12 files", "*.nv12"),
         ("All files", "*.*")
     ]
+
+
+class RawNV12VideoCapture:
+    def __init__(self, filename, width, height, fps):
+        if width <= 0 or height <= 0 or width % 2 or height % 2:
+            raise ValueError("NV12 width and height must be positive even numbers")
+        if fps <= 0:
+            raise ValueError("NV12 frame rate must be greater than zero")
+
+        self.width = width
+        self.height = height
+        self.fps = fps
+        self.frameBytes = width * height * 3 // 2
+        fileSize = os.path.getsize(filename)
+        if fileSize % self.frameBytes:
+            raise ValueError(
+                f"NV12 file size ({fileSize} bytes) is not a whole number "
+                f"of {width}x{height} frames"
+            )
+
+        self.totalFrames = fileSize // self.frameBytes
+        if self.totalFrames == 0:
+            raise ValueError("NV12 file contains no frames")
+
+        self.file = open(filename, "rb")
+        self.framePosition = 0
+        self.opened = True
+
+    def isOpened(self):
+        return self.opened
+
+    def get(self, propertyId):
+        properties = {
+            cv2.CAP_PROP_POS_FRAMES: self.framePosition,
+            cv2.CAP_PROP_FRAME_COUNT: self.totalFrames,
+            cv2.CAP_PROP_FPS: self.fps,
+            cv2.CAP_PROP_FRAME_WIDTH: self.width,
+            cv2.CAP_PROP_FRAME_HEIGHT: self.height,
+        }
+        return properties.get(propertyId, 0)
+
+    def set(self, propertyId, value):
+        if propertyId != cv2.CAP_PROP_POS_FRAMES:
+            return False
+        self.framePosition = max(0, min(int(value), self.totalFrames))
+        return True
+
+    def read(self):
+        if not self.opened or self.framePosition >= self.totalFrames:
+            return False, None
+
+        self.file.seek(self.framePosition * self.frameBytes)
+        nv12Bytes = self.file.read(self.frameBytes)
+        if len(nv12Bytes) != self.frameBytes:
+            raise RuntimeError(
+                f"Could not read complete NV12 frame {self.framePosition}"
+            )
+
+        nv12Frame = np.frombuffer(nv12Bytes, dtype=np.uint8).reshape(
+            self.height * 3 // 2, self.width
+        )
+        frame = cv2.cvtColor(nv12Frame, cv2.COLOR_YUV2BGR_NV12)
+        self.framePosition += 1
+        return True, frame
+
+    def release(self):
+        if self.opened:
+            self.file.close()
+            self.opened = False
+
+
+class RawH264VideoCapture:
+    def __init__(self, filename):
+        self.filename = filename
+        try:
+            probe = subprocess.run(
+                [
+                    "ffprobe", "-v", "error", "-f", "h264", "-count_packets",
+                    "-select_streams", "v:0", "-show_entries",
+                    "stream=width,height,avg_frame_rate,nb_frames,nb_read_packets",
+                    "-of", "json", filename,
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        except FileNotFoundError as error:
+            raise RuntimeError("ffprobe is required for raw H.264 video") from error
+        if probe.returncode:
+            raise RuntimeError(f"Could not inspect H.264 video: {probe.stderr.strip()}")
+
+        streams = json.loads(probe.stdout).get("streams", [])
+        if not streams:
+            raise ValueError("No video stream found in H.264 file")
+        stream = streams[0]
+
+        frameCount = stream.get("nb_read_packets")
+        if not frameCount or frameCount == "N/A":
+            frameCount = stream.get("nb_frames")
+        if not frameCount or frameCount == "N/A":
+            raise ValueError("Could not determine the H.264 frame count")
+
+        self.totalFrames = int(frameCount)
+        self.width = int(stream["width"])
+        self.height = int(stream["height"])
+        frameRate = stream.get("avg_frame_rate", "0/0")
+        try:
+            numerator, denominator = frameRate.split("/", 1)
+            self.fps = float(numerator) / float(denominator)
+        except (ValueError, ZeroDivisionError):
+            self.fps = 25
+        if self.fps <= 0:
+            self.fps = 25
+
+        self.frameBytes = self.width * self.height * 3
+        self.framePosition = 0
+        self.nextFrame = 0
+        self.process = None
+        self.opened = self.totalFrames > 0
+        if self.opened:
+            self._startDecoder()
+
+    def isOpened(self):
+        return self.opened
+
+    def get(self, propertyId):
+        properties = {
+            cv2.CAP_PROP_POS_FRAMES: self.framePosition,
+            cv2.CAP_PROP_FRAME_COUNT: self.totalFrames,
+            cv2.CAP_PROP_FPS: self.fps,
+            cv2.CAP_PROP_FRAME_WIDTH: self.width,
+            cv2.CAP_PROP_FRAME_HEIGHT: self.height,
+        }
+        return properties.get(propertyId, 0)
+
+    def set(self, propertyId, value):
+        if propertyId != cv2.CAP_PROP_POS_FRAMES:
+            return False
+        self.framePosition = max(0, min(int(value), self.totalFrames))
+        return True
+
+    def _stopDecoder(self):
+        if self.process is None:
+            return
+        process = self.process
+        self.process = None
+        if process.poll() is None:
+            process.kill()
+        process.wait()
+        process.stdout.close()
+        process.stderr.close()
+
+    def _startDecoder(self):
+        try:
+            self.process = subprocess.Popen(
+                [
+                    "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
+                    "-f", "h264", "-i", self.filename, "-map", "0:v:0",
+                    "-an", "-sn", "-dn", "-vsync", "0", "-f", "rawvideo",
+                    "-pix_fmt", "bgr24", "pipe:1",
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+        except FileNotFoundError as error:
+            raise RuntimeError("ffmpeg is required for raw H.264 video") from error
+        self.nextFrame = 0
+
+    def _readDecodedFrame(self):
+        frameBytes = self.process.stdout.read(self.frameBytes)
+        if len(frameBytes) == self.frameBytes:
+            self.nextFrame += 1
+            return frameBytes
+        if frameBytes:
+            raise RuntimeError(
+                f"FFmpeg returned an incomplete H.264 frame "
+                f"({len(frameBytes)} of {self.frameBytes} bytes)"
+            )
+
+        stderr = self.process.stderr.read().decode("utf-8", errors="replace")
+        returnCode = self.process.wait()
+        self.process.stdout.close()
+        self.process.stderr.close()
+        self.process = None
+        if returnCode:
+            raise RuntimeError(f"FFmpeg failed to decode H.264 video: {stderr.strip()}")
+        if self.nextFrame < self.totalFrames:
+            raise RuntimeError(
+                f"FFmpeg decoded {self.nextFrame} of {self.totalFrames} H.264 frames"
+            )
+        return None
+
+    def read(self):
+        if not self.opened or self.framePosition >= self.totalFrames:
+            return False, None
+        if self.process is None:
+            self._startDecoder()
+        elif self.framePosition < self.nextFrame:
+            self._stopDecoder()
+            self._startDecoder()
+
+        while self.nextFrame < self.framePosition:
+            if self._readDecodedFrame() is None:
+                return False, None
+
+        frameBytes = self._readDecodedFrame()
+        if frameBytes is None:
+            return False, None
+
+        frame = np.frombuffer(frameBytes, dtype=np.uint8).reshape(
+            self.height, self.width, 3
+        ).copy()
+        self.framePosition += 1
+        return True, frame
+
+    def release(self):
+        self._stopDecoder()
+        self.opened = False
+
 
 class VideoSegmentEditor:
     def __init__(self, root):
@@ -113,6 +338,8 @@ class VideoSegmentEditor:
         self.lastDir = os.path.expanduser("~")  # default to home
         self.videoCap = None
         self.videoName = None
+        self.videoPath = None
+        self.nv12VideoFormat = None
         self.totalFrames = 0
         self.currentFrame = 0
         self.fps = 25
@@ -696,16 +923,49 @@ class VideoSegmentEditor:
             
     def loadVideo(self, filename):
         """Load video and initialize timeline"""
+        newVideoCap = None
+        nv12VideoFormat = None
         try:
-            self.cleanupPreviousVideo()
-            
-            self.videoCap = cv2.VideoCapture(filename)
-            self.videoName = os.path.basename(filename)
-            
-            if not self.videoCap.isOpened():
+            extension = os.path.splitext(filename)[1].lower()
+            if extension == ".nv12":
+                nv12FormatInput = simpledialog.askstring(
+                    "NV12 video format",
+                    "Enter raw NV12 dimensions and frame rate as widthxheight@fps "
+                    "(for example, 1920x1080@25):",
+                    initialvalue="1920x1080@25",
+                    parent=self.root,
+                )
+                if nv12FormatInput is None:
+                    return
+
+                match = re.fullmatch(
+                    r"\s*(\d+)\s*[xX]\s*(\d+)\s*(?:@\s*(\d+(?:\.\d+)?))?\s*",
+                    nv12FormatInput,
+                )
+                if not match:
+                    raise ValueError(
+                        "Enter NV12 format as widthxheight@fps, such as 1920x1080@25"
+                    )
+                width, height = int(match.group(1)), int(match.group(2))
+                fps = float(match.group(3) or 25)
+                newVideoCap = RawNV12VideoCapture(filename, width, height, fps)
+                nv12VideoFormat = (width, height, fps)
+            elif extension == ".h264":
+                newVideoCap = RawH264VideoCapture(filename)
+            else:
+                newVideoCap = cv2.VideoCapture(filename)
+
+            if not newVideoCap.isOpened():
+                newVideoCap.release()
                 messagebox.showerror("Error", "Could not open video file")
                 return
-                
+
+            self.cleanupPreviousVideo()
+            self.videoCap = newVideoCap
+            self.videoName = os.path.basename(filename)
+            self.videoPath = filename
+            self.nv12VideoFormat = nv12VideoFormat
+
             self.initializeVideoProperties()
             self.resetSegmentState()
             self.resetPerformanceCache()
@@ -727,9 +987,15 @@ class VideoSegmentEditor:
             
             # Draw timeline and load first frame
             self.drawTimeline()
+            if self.getCachedOrLoadFrame(0) is None:
+                raise RuntimeError("Could not decode the first video frame")
             self.displayFrame(0)
             
         except Exception as e:
+            if newVideoCap is not None:
+                newVideoCap.release()
+                if self.videoCap is newVideoCap:
+                    self.videoCap = None
             messagebox.showerror("Error", f"Failed to load video: {str(e)}")
 
     def loadExistingAnnotations(self):
@@ -2096,33 +2362,38 @@ class VideoSegmentEditor:
 
     def saveSegmentTemporalAnalysis(self, startFrame, endFrame, uniqueSegmentKey, oppositeSegmentKey, imagesDir):
         """Generate and save temporal analysis image from 64-frame segment"""
-        try:            
-            # Load all 64 frames from the segment
-            frames = []
-            for frameNum in range(startFrame, endFrame + 1):
-                if frameNum in self.frameCache:
-                    # Use cached frame if available
-                    frame = self.frameCache[frameNum]
-                else:
-                    # Load frame from video
-                    self.videoCap.set(cv2.CAP_PROP_POS_FRAMES, frameNum)
-                    ret, frame = self.videoCap.read()
-                    if not ret:
-                        print(f"Warning: Could not read frame {frameNum}, using previous frame")
-                        if frames:  # Use last successful frame if available
-                            frame = frames[-1].copy()
-                        else:
-                            print(f"Error: No frames available for temporal analysis")
-                            return
-                
-                frames.append(frame)
+        try:
+            if not self.videoPath:
+                raise RuntimeError("No source video is loaded")
+            frameCount = endFrame - startFrame + 1
 
             oppositeLabelFile = os.path.join(imagesDir, f"{oppositeSegmentKey}.png")
             if os.path.exists(oppositeLabelFile):
                 os.remove(oppositeLabelFile)
             
-            # Generate temporal analysis image (192x192)
-            temporalImage = self.temporalGenerator.generate_from_frames(frames)
+            if self.nv12VideoFormat:
+                width, height, fps = self.nv12VideoFormat
+                if (width, height) == (1920, 1080):
+                    temporalImage = self.temporalGenerator.generate_from_nv12_file(
+                        self.videoPath,
+                        start_frame=startFrame,
+                        frame_count=frameCount,
+                    )
+                else:
+                    temporalImage = self.temporalGenerator.generate_from_video(
+                        self.videoPath,
+                        start_frame=startFrame,
+                        frame_count=frameCount,
+                        raw_nv12_size=(width, height),
+                        raw_nv12_fps=fps,
+                    )
+            else:
+                temporalImage = self.temporalGenerator.generate_from_video(
+                    self.videoPath,
+                    start_frame=startFrame,
+                    frame_count=frameCount,
+                )
+            self.temporalGenerator.save_raw_histograms("training_histograms.npy")
 
             # Save temporal analysis image
             imagePath = os.path.join(imagesDir, f"{uniqueSegmentKey}.png")

@@ -3,7 +3,9 @@
 import cv2
 import numpy as np
 import json
+import os
 from pathlib import Path
+import subprocess
 from typing import List, Tuple, Dict, Optional, Union
 import logging
 
@@ -24,6 +26,7 @@ class TemporalAnalysisGenerator:
         self.num_regions = num_regions
         self.num_bins = num_bins
         self.temporal_length = temporal_length
+        self.raw_histograms = None
         
         # Validate parameters
         if self.num_regions != 9:
@@ -41,7 +44,7 @@ class TemporalAnalysisGenerator:
         region_width = int(frame_width * 0.4)
         region_height = int(frame_height * 0.4)
         
-        # Grid positions with 30% spacing (creates 20% overlap)
+        # Grid positions with 30% spacing (creates 10% overlap)
         x_positions = [0, int(frame_width * 0.3), int(frame_width * 0.6)]
         y_positions = [0, int(frame_height * 0.3), int(frame_height * 0.6)]
         
@@ -275,6 +278,7 @@ class TemporalAnalysisGenerator:
         try:
             # Process frames to get regional histories
             region_histories = self.process_frame_sequence(frames)
+            self.raw_histograms = np.asarray(region_histories, dtype=np.float64)
             
             # Generate 3x3 grid temporal analysis
             temporal_image = self.create_3x3_temporal_grid(region_histories)
@@ -284,3 +288,184 @@ class TemporalAnalysisGenerator:
         except Exception as e:
             logger.error(f"Error generating temporal analysis: {e}")
             raise
+
+    def generate_from_video(
+        self,
+        video_path: Union[str, Path],
+        start_frame: int = 0,
+        frame_count: Optional[int] = None,
+        raw_nv12_size: Optional[Tuple[int, int]] = None,
+        raw_nv12_fps: float = 25,
+    ) -> np.ndarray:
+        self._validate_frame_range(start_frame, frame_count)
+        extension = Path(video_path).suffix.lower()
+
+        if extension == ".nv12":
+            return self.generate_from_nv12_file(
+                video_path,
+                start_frame=start_frame,
+                frame_count=frame_count,
+                raw_nv12_size=raw_nv12_size,
+                raw_nv12_fps=raw_nv12_fps,
+            )
+
+        if extension in (".h264", ".264"):
+            frames = self._read_h264_frames(video_path, start_frame, frame_count)
+        else:
+            frames = self._read_video_frames(video_path, start_frame, frame_count)
+        return self.generate_from_frames(frames)
+
+    def generate_from_nv12_file(
+        self,
+        video_path: Union[str, Path],
+        start_frame: int = 0,
+        frame_count: Optional[int] = None,
+        raw_nv12_size: Optional[Tuple[int, int]] = None,
+        raw_nv12_fps: float = 25,
+    ) -> np.ndarray:
+        self._validate_frame_range(start_frame, frame_count)
+        width, height = raw_nv12_size or self.frame_size
+        if width <= 0 or height <= 0 or width % 2 or height % 2:
+            raise ValueError("NV12 dimensions must be positive even numbers")
+        if raw_nv12_fps <= 0:
+            raise ValueError("NV12 frame rate must be greater than zero")
+
+        frame_bytes = width * height * 3 // 2
+        file_size = os.path.getsize(video_path)
+        if file_size % frame_bytes:
+            raise ValueError(
+                f"NV12 file size ({file_size} bytes) is not a whole number "
+                f"of {width}x{height} frames"
+            )
+
+        total_frames = file_size // frame_bytes
+        requested_frames = (
+            total_frames - start_frame if frame_count is None else frame_count
+        )
+        if start_frame + requested_frames > total_frames:
+            raise ValueError(
+                f"Requested frames {start_frame} through "
+                f"{start_frame + requested_frames - 1}, but the NV12 file "
+                f"contains {total_frames} frames"
+            )
+
+        frames = []
+        with open(video_path, "rb") as video_file:
+            video_file.seek(start_frame * frame_bytes)
+            for frame_index in range(start_frame, start_frame + requested_frames):
+                nv12_bytes = video_file.read(frame_bytes)
+                if len(nv12_bytes) != frame_bytes:
+                    raise RuntimeError(f"Could not read complete NV12 frame {frame_index}")
+                nv12_frame = np.frombuffer(nv12_bytes, dtype=np.uint8).reshape(
+                    height * 3 // 2, width
+                )
+                frames.append(cv2.cvtColor(nv12_frame, cv2.COLOR_YUV2BGR_NV12))
+
+        return self.generate_from_frames(frames)
+
+    def _read_video_frames(
+        self, video_path: Union[str, Path], start_frame: int, frame_count: Optional[int]
+    ) -> List[np.ndarray]:
+        capture = cv2.VideoCapture(str(video_path))
+        if not capture.isOpened():
+            capture.release()
+            raise RuntimeError(f"Could not open video file: {video_path}")
+
+        try:
+            if start_frame and not capture.set(cv2.CAP_PROP_POS_FRAMES, start_frame):
+                for frame_index in range(start_frame):
+                    success, _ = capture.read()
+                    if not success:
+                        raise ValueError(
+                            f"Could not seek to frame {start_frame} in {video_path}"
+                        )
+
+            frames = []
+            while frame_count is None or len(frames) < frame_count:
+                success, frame = capture.read()
+                if not success:
+                    break
+                frames.append(frame)
+
+            self._validate_read_frame_count(video_path, len(frames), frame_count)
+            return frames
+        finally:
+            capture.release()
+
+    def _read_h264_frames(
+        self, video_path: Union[str, Path], start_frame: int, frame_count: Optional[int]
+    ) -> List[np.ndarray]:
+        probe_command = [
+            "ffprobe", "-v", "error", "-f", "h264", "-select_streams", "v:0",
+            "-show_entries", "stream=width,height", "-of", "json", str(video_path),
+        ]
+        try:
+            probe = subprocess.run(
+                probe_command, capture_output=True, text=True, check=False
+            )
+        except FileNotFoundError as error:
+            raise RuntimeError("ffprobe is required to analyze raw H.264 video") from error
+        if probe.returncode:
+            raise RuntimeError(f"Could not inspect H.264 video: {probe.stderr.strip()}")
+
+        streams = json.loads(probe.stdout).get("streams", [])
+        if not streams:
+            raise ValueError("No video stream found in H.264 file")
+        width = int(streams[0]["width"])
+        height = int(streams[0]["height"])
+        frame_bytes = width * height * 3
+
+        ffmpeg_command = [
+            "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
+            "-f", "h264", "-i", str(video_path), "-map", "0:v:0",
+            "-vf", f"select=gte(n\\,{start_frame})", "-vsync", "0",
+        ]
+        if frame_count is not None:
+            ffmpeg_command.extend(["-frames:v", str(frame_count)])
+        ffmpeg_command.extend(
+            ["-an", "-sn", "-dn", "-f", "rawvideo", "-pix_fmt", "bgr24", "pipe:1"]
+        )
+        try:
+            decoded = subprocess.run(
+                ffmpeg_command, capture_output=True, check=False
+            )
+        except FileNotFoundError as error:
+            raise RuntimeError("ffmpeg is required to analyze raw H.264 video") from error
+        if decoded.returncode:
+            error_text = decoded.stderr.decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"FFmpeg failed to decode H.264 video: {error_text}")
+        if len(decoded.stdout) % frame_bytes:
+            raise RuntimeError("FFmpeg returned an incomplete H.264 frame")
+
+        decoded_count = len(decoded.stdout) // frame_bytes
+        self._validate_read_frame_count(video_path, decoded_count, frame_count)
+        return [
+            np.frombuffer(decoded.stdout, dtype=np.uint8, count=frame_bytes, offset=i * frame_bytes)
+            .reshape(height, width, 3)
+            .copy()
+            for i in range(decoded_count)
+        ]
+
+    @staticmethod
+    def _validate_frame_range(start_frame: int, frame_count: Optional[int]) -> None:
+        if start_frame < 0:
+            raise ValueError("Start frame cannot be negative")
+        if frame_count is not None and frame_count <= 0:
+            raise ValueError("Frame count must be greater than zero")
+
+    @staticmethod
+    def _validate_read_frame_count(
+        video_path: Union[str, Path], actual_count: int, requested_count: Optional[int]
+    ) -> None:
+        if requested_count is not None and actual_count != requested_count:
+            raise ValueError(
+                f"Requested {requested_count} frames from {video_path}, "
+                f"but could read {actual_count}"
+            )
+        if actual_count == 0:
+            raise ValueError(f"No frames found at the requested position in {video_path}")
+
+    def save_raw_histograms(self, output_path: Union[str, Path]) -> None:
+        if self.raw_histograms is None:
+            raise RuntimeError("Generate temporal analysis before saving raw histograms")
+        np.save(output_path, self.raw_histograms)

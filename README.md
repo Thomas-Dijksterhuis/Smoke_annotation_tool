@@ -94,18 +94,24 @@ For every histogram image, an annotation label is included. This label contains 
 
 ## Temporal Saturation Histogram
 
-For each 64-frame segment, the tool generates a **temporal saturation histogram** image:
+For each 64-frame segment, the tool turns the changing colour saturation in nine parts of the video into one **192x192 grayscale image**. This is not one histogram for the whole segment: it keeps a separate time sequence of saturation histograms for each spatial region.
 
-- Each frame is divided into a 3x3 grid (9 regions) with 20% overlap between regions.
-  <img src="Documentation images/overlap_grid.png" alt="overlap_grid" style="zoom: 50%;" />
-- For each region, the saturation channel (from HSV color space) is extracted for all 64 frames.
-  <img src="Documentation images/saturation_overlap_grid.png" alt="saturation_overlap_grid" style="zoom:50%;" />
-- For each region, a histogram of saturation values is computed over time, resulting in a temporal profile of color saturation.
-- The result is a 192x192 grayscale image:
-  - Each region is represented as a 64x64 block (so 3x3 blocks in total).
-  - Pixel intensity in each block encodes the normalized histogram value for that region and time.
-- This image is saved in the `images/` folder and can be used as input for machine learning models.
-  <img src="Documentation images/smoke_video38-3x-RIFE-RIFE4.0-60fps_012283_012346.png" alt="smoke_video38-3x-RIFE-RIFE4.0-60fps_012283_012346" style="zoom: 200%;" />
+### Construction steps
+
+1. **Prepare the frames.** Frames are processed in BGR format. If a frame does not match the configured frame size (1920x1080 by default), it is resized before analysis.
+2. **Choose nine overlapping regions.** Each frame is divided into a 3x3 grid. Every region covers 40% of the frame's width and height, and neighboring regions start 30% of the frame apart. This creates a 10%-of-frame overlap between neighbors.
+   <img src="Documentation images/overlap_grid.png" alt="overlap_grid" style="zoom: 50%;" />
+3. **Measure saturation in each region.** For every frame and region, the tool converts BGR to HSV and takes the saturation channel. Saturation values are scaled from 0-255 to 0-1, then counted into 64 evenly spaced histogram bins. Each frame's histogram is normalized so its bin values sum to approximately 1.
+   <img src="Documentation images/saturation_overlap_grid.png" alt="saturation_overlap_grid" style="zoom:50%;" />
+4. **Build a time-by-saturation matrix for each region.** The 64 histograms for a region are stacked in frame order. Each matrix is 64x64:
+   - Rows represent the 64 frames in the segment, from first to last.
+   - Columns represent the 64 saturation bins, from low to high saturation.
+5. **Normalize and arrange the matrices.** Each region's matrix is independently min-max normalized to grayscale values from 0 to 255. The nine 64x64 matrices are placed in their corresponding 3x3 spatial positions, producing a 192x192 image.
+
+In the resulting image, each 64x64 block corresponds to one region of the original frame; within that block, moving down follows time and moving right follows saturation. Brighter pixels indicate bins with higher frequency relative to that region's minimum and maximum values. Because each region is normalized independently, brightness is useful for seeing patterns within a region, but should not be interpreted as a direct comparison of saturation proportions between different regions.
+
+The generator expects 64 frames. If given fewer, it pads the remaining temporal rows with zeros; if given more, it uses the first 64. The generated image is saved in the `images/` folder and can be used as input for machine learning models.
+<img src="Documentation images/smoke_video38-3x-RIFE-RIFE4.0-60fps_012283_012346.png" alt="smoke_video38-3x-RIFE-RIFE4.0-60fps_012283_012346" style="zoom: 200%;" />
 
 ---
 
@@ -115,7 +121,8 @@ For each 64-frame segment, the tool generates a **temporal saturation histogram*
 ## Technical Information
 
 - **Segment Length:** 64 frames per segment (configurable in `Constants`).
-- **Grid:** Each frame is divided into a 3x3 grid with 20% overlap for temporal analysis.
+- **Grid:** Each frame is divided into a 3x3 grid with 10% overlap for temporal analysis.
+- **GStreamer C API:** `temporal_analysis.h` and `temporal_analysis.c` provide a standalone rolling-window generator. Pass BGR24 frames at 1920x1080 with their actual row stride; the first 63 calls return `TEMPORAL_ANALYSIS_NOT_READY`, and each following call produces a 192x192 grayscale image from the most recent 64 frames. Reset the state between video streams.
 - **Caching:** Frames and processed images are cached for smooth playback.
 - **Performance:**
   - Playback speed is dynamically adjusted to match real-time, skipping frames if necessary.
