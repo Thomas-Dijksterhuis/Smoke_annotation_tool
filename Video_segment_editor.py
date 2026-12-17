@@ -931,8 +931,8 @@ class VideoSegmentEditor:
                 nv12FormatInput = simpledialog.askstring(
                     "NV12 video format",
                     "Enter raw NV12 dimensions and frame rate as widthxheight@fps "
-                    "(for example, 1920x1080@25):",
-                    initialvalue="1920x1080@25",
+                    "(for example, 1920x1080@60):",
+                    initialvalue="1920x1080@60",
                     parent=self.root,
                 )
                 if nv12FormatInput is None:
@@ -2393,7 +2393,6 @@ class VideoSegmentEditor:
                     start_frame=startFrame,
                     frame_count=frameCount,
                 )
-            self.temporalGenerator.save_raw_histograms("training_histograms.npy")
 
             # Save temporal analysis image
             imagePath = os.path.join(imagesDir, f"{uniqueSegmentKey}.png")

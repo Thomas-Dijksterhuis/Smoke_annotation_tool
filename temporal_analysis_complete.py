@@ -2,10 +2,10 @@
 
 import cv2
 import numpy as np
-import json
 import os
 from pathlib import Path
 import subprocess
+import tempfile
 from typing import List, Tuple, Dict, Optional, Union
 import logging
 
@@ -349,19 +349,39 @@ class TemporalAnalysisGenerator:
                 f"contains {total_frames} frames"
             )
 
-        frames = []
         with open(video_path, "rb") as video_file:
             video_file.seek(start_frame * frame_bytes)
-            for frame_index in range(start_frame, start_frame + requested_frames):
-                nv12_bytes = video_file.read(frame_bytes)
-                if len(nv12_bytes) != frame_bytes:
-                    raise RuntimeError(f"Could not read complete NV12 frame {frame_index}")
-                nv12_frame = np.frombuffer(nv12_bytes, dtype=np.uint8).reshape(
-                    height * 3 // 2, width
-                )
-                frames.append(cv2.cvtColor(nv12_frame, cv2.COLOR_YUV2BGR_NV12))
+            data = video_file.read(requested_frames * frame_bytes)
+
+        if (width, height) == self.frame_size:
+            nv12_frames = np.frombuffer(data, dtype=np.uint8).reshape(
+                requested_frames, height * 3 // 2, width
+            )
+            frames = [cv2.cvtColor(f, cv2.COLOR_YUV2BGR_NV12) for f in nv12_frames]
+        else:
+            frames = self._convert_like_mp4(data, width, height, raw_nv12_fps, requested_frames)
 
         return self.generate_from_frames(frames)
+
+    def _convert_like_mp4(
+        self, data: bytes, width: int, height: int, fps: float, count: int
+    ) -> List[np.ndarray]:
+        """Convert NV12 to BGR with OpenCV's video decoder, as the MP4 path does."""
+        with tempfile.TemporaryDirectory() as folder:
+            wrapped = os.path.join(folder, "wrapped.mp4")
+            command = [
+                "ffmpeg", "-nostdin", "-v", "error",
+                "-f", "rawvideo", "-pix_fmt", "nv12", "-s", f"{width}x{height}",
+                "-framerate", str(fps), "-i", "pipe:0",
+                "-c:v", "libx264", "-preset", "ultrafast", "-qp", "0",
+                "-pix_fmt", "yuv420p", "-color_range", "tv",
+                "-colorspace", "smpte170m", wrapped,
+            ]
+            result = subprocess.run(command, input=data, capture_output=True, check=False)
+            if result.returncode:
+                error_text = result.stderr.decode("utf-8", errors="replace").strip()
+                raise RuntimeError(f"FFmpeg could not read NV12 data: {error_text}")
+            return self._read_video_frames(wrapped, 0, count)
 
     def _read_video_frames(
         self, video_path: Union[str, Path], start_frame: int, frame_count: Optional[int]
@@ -395,56 +415,54 @@ class TemporalAnalysisGenerator:
     def _read_h264_frames(
         self, video_path: Union[str, Path], start_frame: int, frame_count: Optional[int]
     ) -> List[np.ndarray]:
-        probe_command = [
-            "ffprobe", "-v", "error", "-f", "h264", "-select_streams", "v:0",
-            "-show_entries", "stream=width,height", "-of", "json", str(video_path),
-        ]
-        try:
-            probe = subprocess.run(
-                probe_command, capture_output=True, text=True, check=False
-            )
-        except FileNotFoundError as error:
-            raise RuntimeError("ffprobe is required to analyze raw H.264 video") from error
-        if probe.returncode:
-            raise RuntimeError(f"Could not inspect H.264 video: {probe.stderr.strip()}")
+        """Decode H.264 to NV12, then convert with cvtColor like .nv12 input."""
+        probe = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0",
+             "-show_entries", "stream=width,height", "-of", "csv=p=0", str(video_path)],
+            capture_output=True, text=True, check=False,
+        )
+        if probe.returncode or not probe.stdout.strip():
+            raise RuntimeError(f"Could not inspect {video_path}: {probe.stderr.strip()}")
+        width, height = (int(v) for v in probe.stdout.split(",")[:2])
+        if (width, height) != self.frame_size:
+            # Original size: use the same decoder and converter as the MP4 path
+            capture = cv2.VideoCapture(str(video_path))
+            try:
+                for _ in range(start_frame):
+                    if not capture.grab():
+                        raise ValueError(f"Could not reach frame {start_frame} in {video_path}")
+                frames = []
+                while frame_count is None or len(frames) < frame_count:
+                    success, frame = capture.read()
+                    if not success:
+                        break
+                    frames.append(frame)
+                self._validate_read_frame_count(video_path, len(frames), frame_count)
+                return frames
+            finally:
+                capture.release()
 
-        streams = json.loads(probe.stdout).get("streams", [])
-        if not streams:
-            raise ValueError("No video stream found in H.264 file")
-        width = int(streams[0]["width"])
-        height = int(streams[0]["height"])
-        frame_bytes = width * height * 3
-
-        ffmpeg_command = [
-            "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
-            "-f", "h264", "-i", str(video_path), "-map", "0:v:0",
-            "-vf", f"select=gte(n\\,{start_frame})", "-vsync", "0",
+        command = [
+            "ffmpeg", "-nostdin", "-v", "error", "-i", str(video_path), "-map", "0:v:0",
+            "-vf", f"select=gte(n\\,{start_frame}),format=nv12", "-vsync", "0",
         ]
         if frame_count is not None:
-            ffmpeg_command.extend(["-frames:v", str(frame_count)])
-        ffmpeg_command.extend(
-            ["-an", "-sn", "-dn", "-f", "rawvideo", "-pix_fmt", "bgr24", "pipe:1"]
-        )
-        try:
-            decoded = subprocess.run(
-                ffmpeg_command, capture_output=True, check=False
-            )
-        except FileNotFoundError as error:
-            raise RuntimeError("ffmpeg is required to analyze raw H.264 video") from error
+            command += ["-frames:v", str(frame_count)]
+        command += ["-f", "rawvideo", "-pix_fmt", "nv12", "pipe:1"]
+        decoded = subprocess.run(command, capture_output=True, check=False)
         if decoded.returncode:
             error_text = decoded.stderr.decode("utf-8", errors="replace").strip()
-            raise RuntimeError(f"FFmpeg failed to decode H.264 video: {error_text}")
-        if len(decoded.stdout) % frame_bytes:
-            raise RuntimeError("FFmpeg returned an incomplete H.264 frame")
+            raise RuntimeError(f"FFmpeg failed to decode {video_path}: {error_text}")
 
-        decoded_count = len(decoded.stdout) // frame_bytes
-        self._validate_read_frame_count(video_path, decoded_count, frame_count)
-        return [
-            np.frombuffer(decoded.stdout, dtype=np.uint8, count=frame_bytes, offset=i * frame_bytes)
-            .reshape(height, width, 3)
-            .copy()
-            for i in range(decoded_count)
-        ]
+        frame_bytes = width * height * 3 // 2
+        if len(decoded.stdout) % frame_bytes:
+            raise RuntimeError("FFmpeg returned an incomplete frame")
+        count = len(decoded.stdout) // frame_bytes
+        self._validate_read_frame_count(video_path, count, frame_count)
+        nv12_frames = np.frombuffer(decoded.stdout, dtype=np.uint8).reshape(
+            count, height * 3 // 2, width
+        )
+        return [cv2.cvtColor(f, cv2.COLOR_YUV2BGR_NV12) for f in nv12_frames]
 
     @staticmethod
     def _validate_frame_range(start_frame: int, frame_count: Optional[int]) -> None:
@@ -464,8 +482,3 @@ class TemporalAnalysisGenerator:
             )
         if actual_count == 0:
             raise ValueError(f"No frames found at the requested position in {video_path}")
-
-    def save_raw_histograms(self, output_path: Union[str, Path]) -> None:
-        if self.raw_histograms is None:
-            raise RuntimeError("Generate temporal analysis before saving raw histograms")
-        np.save(output_path, self.raw_histograms)
